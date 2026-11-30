@@ -36,6 +36,8 @@
 /* USER CODE BEGIN PD */
 #define APP_VECTOR_TABLE_ADDR 0x08008000U
 #define BOOT_WINDOW_MS 2000U
+#define BOOT_REQUEST_ADDR   0x10000000U   /* CCM RAM: uygulamanın bıraktığı not */
+#define BOOT_REQUEST_MAGIC  0x50524F47U   /* ASCII "PROG" */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -130,6 +132,12 @@ int main(void) {
 	IsoTp_Init(&isotp_ctx, MyCanSend);
 	UDS_Init(MyCanSend);
 
+	/* Uygulama "güncelleme modunda kal" notu bıraktı mı? (UDS 10 02) */
+	__HAL_RCC_CCMDATARAMEN_CLK_ENABLE();
+	volatile uint32_t *bootRequest = (volatile uint32_t *) BOOT_REQUEST_ADDR;
+	uint8_t stayInBootloader = (*bootRequest == BOOT_REQUEST_MAGIC);
+	*bootRequest = 0;   /* not tek seferlik: bir sonraki resette normal açılış */
+
 	uint32_t bootStart = HAL_GetTick();
 	uint8_t appChecked = 0;
 	// 3. Mesaj Hazırlığı
@@ -153,7 +161,7 @@ int main(void) {
 			uds_request_ready = 0;
 		}
 
-		if (!appChecked && !UDS_ProgrammingRequested() &&
+		if (!appChecked && !stayInBootloader && !UDS_ProgrammingRequested() &&
 		(HAL_GetTick() - bootStart) > BOOT_WINDOW_MS) {
 			appChecked = 1;
 			if (Flash_AppIsValid()) {
