@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Usage: python3 update_client.py stm32_app.bin [can0]"""
+"""Usage: python3 update_client.py stm32_app.bin [can0]
+
+If an application is running, it is asked for its software version (0x22 F189)
+and then for the programming session (0x10 02): it hands over to the bootloader
+by itself, so no RESET button is needed. After the update the new version is read back.
+"""
 import sys, time, zlib, struct
 import can
 
@@ -51,6 +56,31 @@ class Tester:
         return r
 
 
+def read_version(t, timeout=0.3):
+    """Software version (DID F189) of the running application, or None.
+
+    None means nobody answered (no ECU / still booting) or the bootloader
+    answered with a negative response (it does not implement 0x22)."""
+    try:
+        r = t.request(bytes([0x22, 0xF1, 0x89]), timeout=timeout)
+    except (TimeoutError, RuntimeError, can.CanError):
+        return None
+    if r[:3] != bytes([0x62, 0xF1, 0x89]):
+        return None
+    return r[3:].decode("ascii", "replace")
+
+
+def wait_for_version(t, timeout):
+    """Poll the application until it answers with its version, or give up."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = read_version(t)
+        if v is not None:
+            return v
+        time.sleep(0.2)
+    return None
+
+
 def main():
     path = sys.argv[1]
     channel = sys.argv[2] if len(sys.argv) > 2 else "can0"
@@ -63,7 +93,19 @@ def main():
     print(f"{len(fw)} bytes, CRC32 = {crc:08X}")
 
     t = Tester(channel)
+    t_total = time.time()
 
+    # 1. Is an application running? Ask it for its version and to hand over.
+    old_version = read_version(t)
+    if old_version is not None:
+        print(f"running application: {old_version}")
+        t.request(bytes([0x10, 0x02]))           # application answers 50 02 and resets
+        print("application handed over to the bootloader")
+        time.sleep(0.5)                          # bootloader starts and sees the marker
+    else:
+        print("no application answered (bootloader already waiting, or no valid image)")
+
+    # 2. Open the programming session in the bootloader.
     print("waiting for the bootloader (press RESET if needed)...")
     deadline = time.time() + 30
     while True:
@@ -78,6 +120,7 @@ def main():
     t0 = time.time()
     print("programming session opened")
 
+    # 3. Erase, transfer, verify (unchanged).
     t.request(bytes([0x34, 0x00, 0x44]) + struct.pack(">II", APP_START, len(fw)), timeout=30)
     print("erase done")
 
@@ -100,7 +143,16 @@ def main():
     print(f"update time: {elapsed:.1f} s ({len(fw) / elapsed / 1024:.1f} KB/s)")
 
     t.request(bytes([0x11, 0x01]))
-    print("reset sent, the application should start in about 2 s")
+    print("reset sent, waiting for the new application...")
+
+    # 4. Read the version of the new application.
+    new_version = wait_for_version(t, timeout=10)
+    if new_version is None:
+        sys.exit("the new application did not answer 0x22 F189 within 10 s")
+    print(f"new application: {new_version}")
+    if old_version is not None:
+        print(f"version: {old_version} -> {new_version}")
+    print(f"total time, without touching the board: {time.time() - t_total:.1f} s")
 
 
 main()
